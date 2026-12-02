@@ -1,7 +1,8 @@
-import type {Asset, CaseRecord, Change, CommandContext, EventMeta, JsonObject, Slot} from './contracts.js';
+import type {Asset, CaseRecord, Change, CombinationRecord, CommandContext, EventMeta, JsonObject, Slot} from './contracts.js';
 import {assertFuture, assertRole, assertVersion, choice, fail, instant, integer, key, present, text} from './contracts.js';
 import {assetAt, caseAt, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
+import {combinationRefForAsset, deriveCombinationStatus} from './combination.js';
 
 function current<T extends {version: number}>(item: T, row: JsonObject, field: string): T {
   assertVersion(item, integer(row, field, 1, Number.MAX_SAFE_INTEGER));
@@ -105,16 +106,41 @@ export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): 
     issuedAt: cx.now,
     requestedBy: cx.actor.id,
   };
+  const comboRef = item.caseId ? combinationRefForAsset(view, item.id) : undefined;
   const attached = item.caseId ? caseAt(view, item.caseId, cx.actor) : undefined;
   let status: Asset['status'] = 'maintenance';
   let caseId: string | undefined;
+  let metadataSlotId: string | undefined;
   const changes: Change[] = [];
-  if (attached && (attached.status === 'on-loan' || attached.status === 'returning')) {
+  if (comboRef && (comboRef.segment.state === 'handed-over' || comboRef.segment.state === 'returned')) {
+    // The main device is with the family or back at inspection: the recall notice rides
+    // along and the loan/custody link is preserved until return clearance.
+    status = item.status;
+    caseId = comboRef.combo.caseId;
+    metadataSlotId = comboRef.segment.slotId;
+  } else if (comboRef) {
+    // The device is locked for a future combination segment; withdraw it and release
+    // that segment's appointment so the combination can be coordinated.
+    const {combo, segment} = comboRef;
+    const slot = slotAt(view, segment.slotId, cx.actor);
+    metadataSlotId = segment.slotId;
+    const segments = combo.segments.map(current =>
+      current.index === segment.index
+        ? {...current, state: 'cancelled' as const, cancelReason: 'asset-withdrawn:' + withdrawal.code}
+        : current,
+    ) as unknown as CombinationRecord['segments'];
+    const revisedCombo = {...combo, version: combo.version + 1, segments};
+    changes.push({kind: 'combination', value: {...revisedCombo, status: deriveCombinationStatus(revisedCombo)}});
+    if (slot.status === 'held') {
+      changes.push({kind: 'slot', value: appointmentAfterRelease(slot, cx.now)});
+    }
+  } else if (attached && (attached.status === 'on-loan' || attached.status === 'returning')) {
     status = item.status;
     caseId = attached.id;
   } else if (attached) {
     const hold = present(attached.hold, 'Allocation');
     const slot = slotAt(view, hold.slotId, cx.actor);
+    metadataSlotId = hold.slotId;
     changes.push({kind: 'case', value: {
       ...attached, status: 'assessed', version: attached.version + 1,
       hold: undefined, fitting: undefined,
@@ -128,7 +154,8 @@ export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): 
   };
   changes.push({kind: 'asset', value: revised});
   return result(cx, 'asset-withdrawn', revised, {
-    caseId: attached?.id, assetId: item.id, slotId: attached?.hold?.slotId, reason: withdrawal.code,
+    caseId: attached?.id ?? comboRef?.combo.caseId, assetId: item.id,
+    slotId: metadataSlotId ?? attached?.hold?.slotId, reason: withdrawal.code,
   }, changes);
 }
 

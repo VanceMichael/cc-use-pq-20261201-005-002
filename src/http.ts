@@ -9,6 +9,10 @@ import type {JournalStore} from './state.js';
 import {allocationWorklist, assetHistory, exceptionDesk, stationActivity} from './reporting.js';
 import {inventoryCapacity, previewSchedule} from './schedule.js';
 import {custodyDesk, receiptLookup} from './custody.js';
+import {
+  attachmentInventory, combinationDetail, combinationList, combinationPlan,
+  combinationWorkQueue,
+} from './combination.js';
 
 interface StaffEntry {
   readonly hash: Buffer;
@@ -136,7 +140,33 @@ function singleParameter(url: URL, field: string): string | undefined {
 function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unknown {
   const view = store.read();
   if (url.pathname === '/desk') {
-    return {station: actor.station, asOf: now, sequence: view.sequence, items: workQueue(view, actor, now)};
+    return {
+      station: actor.station, asOf: now, sequence: view.sequence,
+      items: workQueue(view, actor, now),
+      combinations: combinationWorkQueue(view, actor, now),
+    };
+  }
+  if (url.pathname === '/attachments') {
+    return {station: actor.station, sequence: view.sequence, items: attachmentInventory(view, actor)};
+  }
+  if (url.pathname === '/combinations') {
+    return {station: actor.station, asOf: now, sequence: view.sequence, items: combinationList(view, actor, now)};
+  }
+  if (url.pathname === '/combinations/plan') {
+    const caseId = singleParameter(url, 'caseId');
+    if (!caseId) {
+      return fail('invalid_parameter', 'caseId is required', 400);
+    }
+    const limit = singleParameter(url, 'limit') ?? '12';
+    if (!/^[1-9]\d{0,2}$/.test(limit)) {
+      return fail('invalid_limit', 'Plan limit must be between 1 and 100', 400);
+    }
+    return combinationPlan(view, actor, key({id: caseId}, 'id'), now, Number(limit));
+  }
+  const combination = /^\/combinations\/([^/]+)$/.exec(url.pathname);
+  if (combination?.[1]) {
+    const id = key({id: combination[1]}, 'id');
+    return combinationDetail(view, actor, id, now);
   }
   if (url.pathname === '/stock') {
     return {station: actor.station, sequence: view.sequence, items: stationInventory(view, actor)};
@@ -180,7 +210,7 @@ function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unk
     const id = key({id: asset[1]}, 'id');
     return {sequence: view.sequence, assetId: id, items: assetHistory(view, actor, id)};
   }
-  const target = /^\/cases\/([^/]+)(?:\/(plans|history))?$/.exec(url.pathname);
+  const target = /^\/cases\/([^/]+)(?:\/(plans|history|combination-plan|combination-plans|combinations))?$/.exec(url.pathname);
   if (!target?.[1]) {
     return fail('not_found', 'Unknown endpoint', 404);
   }
@@ -191,6 +221,13 @@ function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unk
       return fail('invalid_limit', 'Plan limit must be between 1 and 100', 400);
     }
     return candidatePlans(view, actor, id, now, Number(limit));
+  }
+  if (target[2] === 'combination-plan' || target[2] === 'combination-plans' || target[2] === 'combinations') {
+    const limit = singleParameter(url, 'limit') ?? '12';
+    if (!/^[1-9]\d{0,2}$/.test(limit)) {
+      return fail('invalid_limit', 'Plan limit must be between 1 and 100', 400);
+    }
+    return combinationPlan(view, actor, id, now, Number(limit));
   }
   if (target[2] === 'history') {
     return {caseId: id, sequence: view.sequence, items: caseHistory(view, actor, id)};

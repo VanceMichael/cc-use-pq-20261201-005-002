@@ -19,6 +19,30 @@ export type AssetStatus =
   | 'maintenance'
   | 'retired';
 export type SlotStatus = 'available' | 'held' | 'used' | 'cancelled';
+export type AttachmentStatus =
+  | 'inspection'
+  | 'available'
+  | 'on-loan'
+  | 'maintenance'
+  | 'retired';
+export type CombinationSegmentState =
+  | 'booked'
+  | 'fitted'
+  | 'handed-over'
+  | 'returned'
+  | 'cleared'
+  | 'failed'
+  | 'cancelled';
+export type CombinationStatus =
+  | 'scheduled'
+  | 'first-trial'
+  | 'second-scheduled'
+  | 'blocked-attachment'
+  | 'second-trial'
+  | 'completed'
+  | 'cancel-pending'
+  | 'cancelled'
+  | 'failed';
 
 export interface Actor {
   readonly id: string;
@@ -100,6 +124,7 @@ export interface CaseRecord {
   readonly returnReceipt?: ReturnReceipt;
   readonly closedAt?: string;
   readonly closeReason?: string;
+  readonly combinationId?: string;
 }
 
 export interface Asset {
@@ -131,10 +156,115 @@ export interface Slot {
   readonly caseId?: string;
 }
 
+export interface Attachment {
+  readonly id: string;
+  readonly station: string;
+  /** Independent physical number of the accessory. */
+  readonly serial: string;
+  readonly label?: string;
+  /** Main-equipment kinds this accessory can be mounted on. */
+  readonly fitsKinds: readonly EquipmentKind[];
+  readonly version: number;
+  readonly status: AttachmentStatus;
+  readonly combinationId?: string;
+  readonly caseId?: string;
+  /** Handover receipt that currently has this attachment out. */
+  readonly receipt?: string;
+  readonly inspectedAt?: string;
+  readonly inspectionNote?: string;
+  readonly availableSince?: string;
+}
+
+export interface CombinationSegment {
+  readonly index: 1 | 2;
+  readonly mainAssetId: string;
+  readonly slotId: string;
+  readonly assessmentRevision: number;
+  readonly expiresAt: string;
+  readonly state: CombinationSegmentState;
+  readonly fitting?: Fitting;
+  readonly handoverReceipt?: string;
+  readonly handoverAt?: string;
+  readonly dueAt?: string;
+  readonly returnReceipt?: string;
+  readonly returnedAt?: string;
+  readonly returnCondition?: ReturnReceipt['condition'];
+  readonly clearedAt?: string;
+  readonly clearPassed?: boolean;
+  readonly cancelReason?: string;
+}
+
+/** One physical item recorded on a multi-item handover receipt. */
+export interface CustodyLine {
+  readonly itemType: 'main' | 'attachment';
+  readonly itemId: string;
+  readonly serial: string;
+  readonly handedOverAt: string;
+  readonly receipt: string;
+  readonly returnedAt?: string;
+  readonly returnReceipt?: string;
+  readonly condition?: ReturnReceipt['condition'];
+  readonly clearedAt?: string;
+  readonly clearPassed?: boolean;
+  readonly clearanceNote?: string;
+}
+
+export interface HandoverReceiptRecord {
+  readonly id: string;
+  readonly at: string;
+  readonly officer: string;
+  readonly segment: 1 | 2;
+  readonly dueAt: string;
+  readonly lines: readonly CustodyLine[];
+}
+
+export interface CombinationReturnReceipt {
+  readonly id: string;
+  readonly at: string;
+  readonly officer: string;
+  readonly segment?: 1 | 2;
+  readonly itemType: 'main' | 'attachment';
+  readonly itemId: string;
+  readonly serial: string;
+  readonly condition: ReturnReceipt['condition'];
+}
+
+export interface AttachmentReplacement {
+  readonly fromAttachmentId: string;
+  readonly toAttachmentId: string;
+  readonly at: string;
+  readonly officer: string;
+  readonly reason?: string;
+}
+
+export interface CombinationRecord {
+  readonly id: string;
+  readonly station: string;
+  readonly caseId: string;
+  readonly applicantReference: string;
+  readonly assessmentRevision: number;
+  readonly version: number;
+  readonly status: CombinationStatus;
+  readonly createdAt: string;
+  readonly createdBy: string;
+  readonly segments: readonly [CombinationSegment, CombinationSegment];
+  /** Attachment currently assigned to the combination (may be replaced). */
+  readonly attachmentId: string;
+  readonly attachmentVersion: number;
+  readonly handoverReceipts: readonly HandoverReceiptRecord[];
+  readonly returnReceipts: readonly CombinationReturnReceipt[];
+  readonly replacements: readonly AttachmentReplacement[];
+  readonly cancelReason?: string;
+  readonly closedAt?: string;
+}
+
 export interface EventMeta {
   readonly caseId?: string;
   readonly assetId?: string;
   readonly slotId?: string;
+  readonly combinationId?: string;
+  readonly attachmentId?: string;
+  readonly segment?: number;
   readonly reason?: string;
 }
 
@@ -149,7 +279,9 @@ export interface Audit {
 export type Change =
   | {readonly kind: 'case'; readonly value: CaseRecord}
   | {readonly kind: 'asset'; readonly value: Asset}
-  | {readonly kind: 'slot'; readonly value: Slot};
+  | {readonly kind: 'slot'; readonly value: Slot}
+  | {readonly kind: 'attachment'; readonly value: Attachment}
+  | {readonly kind: 'combination'; readonly value: CombinationRecord};
 
 export interface ChangeSet {
   readonly changes: readonly Change[];

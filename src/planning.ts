@@ -3,6 +3,7 @@ import {assertRole, fail} from './contracts.js';
 import {mismatch} from './station.js';
 import type {View} from './state.js';
 import {caseAt} from './state.js';
+import {combinationSummaryForCase, activeCombinationForCase} from './combination.js';
 
 const natural = new Intl.Collator('en', {numeric: true});
 
@@ -185,7 +186,8 @@ const byRole: Readonly<Record<Actor['role'], readonly CaseRecord['status'][]>> =
 export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
   const statuses = byRole[actor.role];
   return [...view.cases.values()]
-    .filter(item => item.station === actor.station && statuses.includes(item.status))
+    .filter(item => item.station === actor.station && statuses.includes(item.status) &&
+      !activeCombinationForCase(view, item.id))
     .map(item => workCard(item, at))
     .sort((left, right) =>
       Number(right.overdue) - Number(left.overdue) ||
@@ -209,6 +211,7 @@ export function caseDetail(view: View, actor: Actor, id: string, at: string) {
     returnReceipt: item.returnReceipt,
     closedAt: item.closedAt,
     closeReason: item.closeReason,
+    combination: combinationSummaryForCase(view, item.id),
   };
 }
 

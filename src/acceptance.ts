@@ -22,7 +22,7 @@ interface BasicResponse {
   readonly error?: string;
 }
 
-async function accept(): Promise<void> {
+async function accept(): Promise<Verification[]> {
   const directory = await mkdtemp(join(tmpdir(), 'equipment-desk-'));
   const roles = ['intake', 'assessor', 'stock', 'dispatch', 'supervisor'] as const;
   const staff = roles.map(role => ({id: role, role, station: 'east', token: randomBytes(24).toString('hex')}));
@@ -143,15 +143,196 @@ async function accept(): Promise<void> {
     const history = await get<{items: {action: string}[]}>('supervisor', '/cases/sample-case/history');
     assert.equal(history.items.filter(row => row.action === 'case-opened').length, 1);
     checks.push({name: 'restart', observed: 'Closed case, recall and the original command receipt survived reopening'});
-    process.stdout.write(JSON.stringify({checks}, null, 2) + '\n');
+    return checks;
   } finally {
     await close();
     await rm(directory, {recursive: true, force: true});
   }
 }
 
+async function acceptCombination(): Promise<Verification[]> {
+  const directory = await mkdtemp(join(tmpdir(), 'equipment-combo-'));
+  const roles = ['intake', 'assessor', 'stock', 'dispatch', 'supervisor'] as const;
+  const staff = roles.map(role => ({id: role, role, station: 'east', token: randomBytes(24).toString('hex')}));
+  const checks: Verification[] = [];
+  let clock = '2026-10-01T08:00:00.000Z';
+  const journal = join(directory, 'station.json');
+  const accounts = new StaffAccounts(staff);
+  const store = new JournalStore(journal);
+  const server = stationServer(store, accounts, () => clock);
+  let base = '';
+  let requestId = 0;
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address() as AddressInfo;
+  base = 'http://127.0.0.1:' + address.port;
+  function credentials(role: StaffRole) {
+    const account = staff.find(value => value.role === role);
+    assert(account);
+    return {Authorization: 'Bearer ' + account.token};
+  }
+  async function command(
+    role: StaffRole,
+    name: string,
+    data: Record<string, unknown>,
+    expectedStatus = 200,
+  ): Promise<BasicResponse & Record<string, unknown>> {
+    const response = await fetch(base + '/commands/' + name, {
+      method: 'POST',
+      headers: {...credentials(role), 'Content-Type': 'application/json'},
+      body: JSON.stringify({requestId: 'combo-accept-' + ++requestId, ...data}),
+    });
+    const value = await response.json() as BasicResponse & Record<string, unknown>;
+    assert.equal(response.status, expectedStatus, JSON.stringify(value));
+    return value;
+  }
+  async function get<T>(role: StaffRole, path: string): Promise<T> {
+    const response = await fetch(base + path, {headers: credentials(role)});
+    assert.equal(response.status, 200, path);
+    return await response.json() as T;
+  }
+  try {
+    await command('stock', 'registerAsset', {
+      id: 'combo-chair-a', serial: 'combo-serial-a', kind: 'wheelchair', widthMm: 520,
+      loadKg: 200, features: ['foldable'],
+    });
+    await command('stock', 'inspect', {assetId: 'combo-chair-a', assetVersion: 1, passed: true, note: 'Checked'});
+    await command('stock', 'registerAsset', {
+      id: 'combo-chair-b', serial: 'combo-serial-b', kind: 'wheelchair', widthMm: 505,
+      loadKg: 200, features: ['foldable'],
+    });
+    await command('stock', 'inspect', {assetId: 'combo-chair-b', assetVersion: 1, passed: true, note: 'Checked'});
+    await command('stock', 'registerAttachment', {
+      id: 'combo-strap', serial: 'combo-attachment-sn', label: 'Shared mounting strap',
+      fitsKinds: ['wheelchair'],
+    });
+    await command('stock', 'inspectAttachment', {
+      attachmentId: 'combo-strap', attachmentVersion: 1, passed: true, note: 'Fits both chairs',
+    });
+    await command('assessor', 'addSlot', {
+      id: 'combo-slot-1', specialist: 'assessor', kinds: ['wheelchair'],
+      startsAt: '2026-10-05T09:00:00.000Z', endsAt: '2026-10-05T09:30:00.000Z',
+    });
+    await command('assessor', 'addSlot', {
+      id: 'combo-slot-2', specialist: 'assessor', kinds: ['wheelchair'],
+      startsAt: '2026-10-12T09:00:00.000Z', endsAt: '2026-10-12T09:30:00.000Z',
+    });
+    await command('intake', 'openCase', {
+      id: 'combo-case',
+      applicant: {reference: 'combo-family', contactChannel: 'station desk', district: 'east-village'},
+      requestedKind: 'wheelchair', priority: 'urgent', targetAt: '2026-10-20T12:00:00.000Z',
+    });
+    await command('assessor', 'assess', {
+      caseId: 'combo-case', caseVersion: 1, evidence: 'Two chairs measured against one profile',
+      profile: {
+        kind: 'wheelchair', minWidthMm: 480, maxWidthMm: 530, loadKg: 100,
+        requiredFeatures: ['foldable'],
+      },
+    });
+    const plan = await get<{candidates: {attachmentId: string}[]}>('intake',
+      '/cases/combo-case/combination-plan?limit=12');
+    assert.ok(plan.candidates.some(candidate => candidate.attachmentId === 'combo-strap'));
+    const booked = await command('intake', 'reserveCombination', {
+      combinationId: 'combo-trial',
+      caseId: 'combo-case', caseVersion: 2,
+      attachmentId: 'combo-strap', attachmentVersion: 2,
+      segments: [
+        {index: 1, assetId: 'combo-chair-a', assetVersion: 2, slotId: 'combo-slot-1', slotVersion: 1},
+        {index: 2, assetId: 'combo-chair-b', assetVersion: 2, slotId: 'combo-slot-2', slotVersion: 1},
+      ],
+    });
+    assert.equal(booked.status, 'scheduled');
+    checks.push({name: 'combination-booking', observed: 'Latest assessment produced two dated segments and one shared attachment in one formal booking'});
+
+    clock = '2026-10-05T09:04:00.000Z';
+    await command('assessor', 'fitCombination', {
+      combinationId: 'combo-trial', combinationVersion: 1, segment: 1,
+      satisfactory: true, evidence: 'First chair accepted',
+    });
+    await command('dispatch', 'handoverCombination', {
+      combinationId: 'combo-trial', combinationVersion: 2, segment: 1,
+      receipt: 'combo-delivery-1', dueAt: '2026-10-20T00:00:00.000Z',
+      items: [
+        {itemType: 'main', itemId: 'combo-chair-a', serial: 'combo-serial-a'},
+        {itemType: 'attachment', itemId: 'combo-strap', serial: 'combo-attachment-sn'},
+      ],
+    });
+    const receipt1 = await get<{lines: {serial: string}[]; outstanding: {serial: string}[]}>('dispatch',
+      '/custody/receipts/combo-delivery-1');
+    assert.deepEqual(receipt1.lines.map(line => line.serial),
+      ['combo-serial-a', 'combo-attachment-sn']);
+    checks.push({name: 'combination-first-handover', observed: 'One receipt recorded both physical numbers actually issued'});
+
+    clock = '2026-10-06T09:03:00.000Z';
+    await command('dispatch', 'acceptCombinationReturn', {
+      combinationId: 'combo-trial', combinationVersion: 3,
+      itemType: 'main', segment: 1, serial: 'combo-serial-a',
+      receipt: 'combo-return-a', condition: 'clear',
+    });
+    await command('stock', 'clearCombinationReturn', {
+      combinationId: 'combo-trial', combinationVersion: 4,
+      itemType: 'main', segment: 1, passed: true, note: 'First chair cleared',
+    });
+    checks.push({name: 'combination-first-return', observed: 'First main was returned and cleared while the attachment stayed with the family'});
+
+    clock = '2026-10-12T09:04:00.000Z';
+    await command('assessor', 'fitCombination', {
+      combinationId: 'combo-trial', combinationVersion: 5, segment: 2,
+      satisfactory: true, evidence: 'Second chair preferred',
+    });
+    await command('dispatch', 'handoverCombination', {
+      combinationId: 'combo-trial', combinationVersion: 6, segment: 2,
+      receipt: 'combo-delivery-2', dueAt: '2026-10-27T00:00:00.000Z',
+      attachmentId: 'combo-strap', attachmentSerial: 'combo-attachment-sn',
+      items: [{itemType: 'main', itemId: 'combo-chair-b', serial: 'combo-serial-b'}],
+    });
+    const receipt2 = await get<{lines: {serial: string}[]; outstanding: {serial: string}[]}>('dispatch',
+      '/custody/receipts/combo-delivery-2');
+    assert.deepEqual(receipt2.lines.map(line => line.serial), ['combo-serial-b']);
+    assert.deepEqual(receipt2.outstanding.map(line => line.serial), ['combo-serial-b']);
+    const receipt1After = await get<{outstanding: {serial: string}[]}>('dispatch',
+      '/custody/receipts/combo-delivery-1');
+    assert.deepEqual(receipt1After.outstanding.map(line => line.serial), ['combo-attachment-sn']);
+    checks.push({name: 'combination-second-handover', observed: 'Second handover verified the same attachment already on the first receipt and issued only the second chair'});
+
+    clock = '2026-10-13T09:00:00.000Z';
+    await command('dispatch', 'acceptCombinationReturn', {
+      combinationId: 'combo-trial', combinationVersion: 7,
+      itemType: 'main', segment: 2, serial: 'combo-serial-b',
+      receipt: 'combo-return-b', condition: 'clear',
+    });
+    await command('dispatch', 'acceptCombinationReturn', {
+      combinationId: 'combo-trial', combinationVersion: 8,
+      itemType: 'attachment', attachmentId: 'combo-strap', serial: 'combo-attachment-sn',
+      receipt: 'combo-return-x', condition: 'clear',
+    });
+    await command('stock', 'clearCombinationReturn', {
+      combinationId: 'combo-trial', combinationVersion: 9,
+      itemType: 'main', segment: 2, passed: true, note: 'Second chair cleared',
+    });
+    await command('stock', 'clearCombinationReturn', {
+      combinationId: 'combo-trial', combinationVersion: 10,
+      itemType: 'attachment', attachmentId: 'combo-strap', passed: true, note: 'Attachment checked',
+    });
+    const final = await get<{status: string}>('supervisor', '/combinations/combo-trial');
+    assert.equal(final.status, 'completed');
+    const family = await get<{status: string}>('intake', '/cases/combo-case');
+    assert.equal(family.status, 'closed');
+    checks.push({name: 'combination-completion', observed: 'Both chairs and the shared attachment were returned, inspected and the combination closed'});
+    return checks;
+  } finally {
+    server.close();
+    server.closeIdleConnections();
+    await once(server, 'close');
+    store.close();
+    await rm(directory, {recursive: true, force: true});
+  }
+}
+
 try {
-  await accept();
+  const baseline = await accept();
+  const combination = await acceptCombination();
+  process.stdout.write(JSON.stringify({checks: [...baseline, ...combination]}, null, 2) + '\n');
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

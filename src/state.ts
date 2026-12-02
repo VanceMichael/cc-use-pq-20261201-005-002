@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname} from 'node:path';
-import type {Actor, Asset, Audit, CaseRecord, ChangeSet, Result, Slot} from './contracts.js';
+import type {Actor, Asset, AssetStatus, Attachment, Audit, CaseRecord, ChangeSet, CombinationRecord, Result, Slot} from './contracts.js';
 import {DeskError, fail, present} from './contracts.js';
 
 export interface View {
@@ -9,6 +9,8 @@ export interface View {
   readonly cases: ReadonlyMap<string, CaseRecord>;
   readonly assets: ReadonlyMap<string, Asset>;
   readonly slots: ReadonlyMap<string, Slot>;
+  readonly attachments: ReadonlyMap<string, Attachment>;
+  readonly combinations: ReadonlyMap<string, CombinationRecord>;
   readonly audits: readonly TraceEntry[];
 }
 
@@ -66,7 +68,10 @@ function receiptKey(actor: Actor, key: string): string {
 }
 
 function empty(): View {
-  return {sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(), audits: []};
+  return {
+    sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(),
+    attachments: new Map(), combinations: new Map(), audits: [],
+  };
 }
 
 function advanced<T extends {id: string; version: number}>(
@@ -78,6 +83,25 @@ function advanced<T extends {id: string; version: number}>(
     throw new Error('Journal version does not follow previous record for ' + value.id);
   }
   target.set(value.id, value);
+}
+
+function combinationReferencesAsset(view: View, assetId: string): boolean {
+  for (const combo of view.combinations.values()) {
+    if (combo.segments.some(segment => segment.mainAssetId === assetId &&
+      ['booked', 'fitted', 'handed-over', 'returned'].includes(segment.state))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function combinationReferencesSlot(view: View, slotId: string): boolean {
+  for (const combo of view.combinations.values()) {
+    if (combo.segments.some(segment => segment.slotId === slotId && segment.state === 'booked')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function validateLinks(view: View): void {
@@ -103,7 +127,7 @@ function validateLinks(view: View): void {
     if (asset.caseId !== item.id || slot.caseId !== item.id) {
       throw new Error('Allocation points to unrelated records: ' + item.id);
     }
-    const assetByCase: Record<string, string> = {
+    const assetByCase: Record<string, AssetStatus> = {
       reserved: 'held', fitting: 'held', 'on-loan': 'on-loan', returning: 'inspection',
     };
     if (asset.status !== assetByCase[item.status]) {
@@ -116,7 +140,8 @@ function validateLinks(view: View): void {
   for (const asset of view.assets.values()) {
     if (asset.caseId) {
       const item = view.cases.get(asset.caseId);
-      if (item?.hold?.assetId !== asset.id || item.status === 'closed') {
+      const viaSingleLoan = item?.hold?.assetId === asset.id && item.status !== 'closed';
+      if (!viaSingleLoan && !combinationReferencesAsset(view, asset.id)) {
         throw new Error('Asset points to an inactive case: ' + asset.id);
       }
     } else if (asset.status === 'held' || asset.status === 'on-loan') {
@@ -124,11 +149,86 @@ function validateLinks(view: View): void {
     }
   }
   for (const slot of view.slots.values()) {
-    if (slot.status === 'held' && (!slot.caseId || view.cases.get(slot.caseId)?.hold?.slotId !== slot.id)) {
+    if (slot.status === 'held' && (!slot.caseId ||
+      (view.cases.get(slot.caseId)?.hold?.slotId !== slot.id &&
+        !combinationReferencesSlot(view, slot.id)))) {
       throw new Error('Reserved appointment has no active allocation: ' + slot.id);
     }
-    if ((slot.status === 'available' || slot.status === 'cancelled') && slot.caseId) {
+    if ((slot.status === 'available' || slot.status === 'cancelled') && slot.caseId &&
+      !combinationReferencesSlot(view, slot.id)) {
       throw new Error('Free appointment carries an allocation: ' + slot.id);
+    }
+  }
+  for (const attachment of view.attachments.values()) {
+    if (attachment.status === 'retired') {
+      continue;
+    }
+    if (attachment.combinationId) {
+      const combo = view.combinations.get(attachment.combinationId);
+      if (!combo || combo.station !== attachment.station) {
+        throw new Error('Attachment points to an unknown combination: ' + attachment.id);
+      }
+      if (attachment.caseId !== combo.caseId) {
+        throw new Error('Attachment and combination disagree on the family: ' + attachment.id);
+      }
+    } else if (attachment.status === 'on-loan') {
+      throw new Error('Allocated attachment has no combination: ' + attachment.id);
+    }
+  }
+  for (const combo of view.combinations.values()) {
+    const family = view.cases.get(combo.caseId);
+    if (!family || family.station !== combo.station) {
+      throw new Error('Combination points to an unknown family case: ' + combo.id);
+    }
+    const assessment = family.assessment;
+    if (!assessment || assessment.revision !== combo.assessmentRevision) {
+      throw new Error('Combination lost its assessment revision: ' + combo.id);
+    }
+    const attachment = present(view.attachments.get(combo.attachmentId), 'Combination attachment');
+    if (attachment.station !== combo.station) {
+      throw new Error('Combination crosses stations: ' + combo.id);
+    }
+    for (const segment of combo.segments) {
+      const asset = present(view.assets.get(segment.mainAssetId), 'Combination main device');
+      const slot = present(view.slots.get(segment.slotId), 'Combination appointment');
+      if (asset.station !== combo.station || slot.station !== combo.station) {
+        throw new Error('Combination resource crosses stations: ' + combo.id);
+      }
+      const active = ['booked', 'fitted', 'handed-over', 'returned'].includes(segment.state);
+      if (active) {
+        if (asset.caseId !== combo.caseId || slot.caseId !== combo.caseId) {
+          throw new Error('Combination segment resources lost their family link: ' + combo.id);
+        }
+        const expectedAsset: Record<string, AssetStatus> = {
+          booked: 'held', fitted: 'held', 'handed-over': 'on-loan', returned: 'inspection',
+        };
+        if (asset.status !== expectedAsset[segment.state]) {
+          throw new Error('Combination main device and segment disagree: ' + combo.id + '#' + segment.index);
+        }
+        if (slot.status !== (segment.state === 'booked' ? 'held' : 'used')) {
+          throw new Error('Combination appointment and segment disagree: ' + combo.id + '#' + segment.index);
+        }
+      }
+      if (segment.state === 'cleared' || segment.state === 'cancelled' || segment.state === 'failed') {
+        if (asset.status === 'held' || asset.status === 'on-loan') {
+          throw new Error('Settled combination segment still holds its main device: ' + combo.id + '#' + segment.index);
+        }
+      }
+    }
+    for (const receipt of combo.handoverReceipts) {
+      for (const line of receipt.lines) {
+        if (line.itemType === 'main') {
+          const asset = view.assets.get(line.itemId);
+          if (!asset || asset.serial !== line.serial) {
+            throw new Error('Receipt line does not match the main device: ' + receipt.id);
+          }
+        } else {
+          const item = view.attachments.get(line.itemId);
+          if (!item || item.serial !== line.serial) {
+            throw new Error('Receipt line does not match the attachment: ' + receipt.id);
+          }
+        }
+      }
     }
   }
 }
@@ -140,6 +240,8 @@ function apply(view: View, entry: Commit): View {
   const cases = new Map(view.cases);
   const assets = new Map(view.assets);
   const slots = new Map(view.slots);
+  const attachments = new Map(view.attachments);
+  const combinations = new Map(view.combinations);
   for (const change of entry.changes) {
     switch (change.kind) {
       case 'case':
@@ -151,12 +253,18 @@ function apply(view: View, entry: Commit): View {
       case 'slot':
         advanced(slots, change.value);
         break;
+      case 'attachment':
+        advanced(attachments, change.value);
+        break;
+      case 'combination':
+        advanced(combinations, change.value);
+        break;
       default:
         throw new Error('Unsupported journal record type');
     }
   }
   const audits = [...view.audits, ...entry.audits.map(audit => ({...audit, sequence: entry.sequence}))];
-  const next = {sequence: entry.sequence, cases, assets, slots, audits};
+  const next = {sequence: entry.sequence, cases, assets, slots, attachments, combinations, audits};
   validateLinks(next);
   return next;
 }
@@ -326,6 +434,14 @@ export function assetAt(view: View, id: string, actor: Actor): Asset {
 
 export function slotAt(view: View, id: string, actor: Actor): Slot {
   return scoped(view.slots.get(id), actor, 'Appointment');
+}
+
+export function attachmentAt(view: View, id: string, actor: Actor): Attachment {
+  return scoped(view.attachments.get(id), actor, 'Attachment');
+}
+
+export function combinationAt(view: View, id: string, actor: Actor): CombinationRecord {
+  return scoped(view.combinations.get(id), actor, 'Combination trial');
 }
 
 function scoped<T extends {station: string}>(row: T | undefined, actor: Actor, label: string): T {

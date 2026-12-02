@@ -194,6 +194,23 @@ export function exceptionDesk(view: View, actor: Actor, at: string) {
   const cases = [...view.cases.values()].filter(item => item.station === actor.station);
   const assets = [...view.assets.values()].filter(item => item.station === actor.station);
   const slots = [...view.slots.values()].filter(item => item.station === actor.station);
+  const attachmentTasks = actor.role === 'supervisor' || actor.role === 'stock'
+    ? [...view.attachments.values()]
+      .filter(item => item.station === actor.station &&
+        (item.status === 'inspection' || item.status === 'maintenance'))
+      .sort(compareId)
+      .map(item => ({
+        id: item.id, serial: item.serial, status: item.status,
+        combinationId: item.combinationId,
+        reason: item.status === 'inspection' ? 'inspect-attachment' : 'maintain-attachment',
+      }))
+    : [];
+  const blockedCombinations = actor.role === 'supervisor' || actor.role === 'intake'
+    ? [...view.combinations.values()]
+      .filter(item => item.station === actor.station && item.status === 'blocked-attachment')
+      .sort(compareId)
+      .map(item => ({id: item.id, caseId: item.caseId, version: item.version, attachmentId: item.attachmentId}))
+    : [];
   return {
     at,
     sequence: view.sequence,
@@ -207,6 +224,8 @@ export function exceptionDesk(view: View, actor: Actor, at: string) {
           const task = inspectionTask(asset);
           return task ? [task] : [];
         }) : [],
+    attachmentTasks,
+    blockedCombinations,
   };
 }
 

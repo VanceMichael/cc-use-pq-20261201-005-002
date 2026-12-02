@@ -8,6 +8,12 @@ import {assetAt, caseAt, JournalStore, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
 import {correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting} from './exceptions.js';
 import {checkReceipt, custodyTime} from './custody.js';
+import {
+  acceptCombinationReturn, cancelCombination, cancelCombinationSegment, cancelSecondSegment,
+  clearCombinationReturn, fitCombination, handoverCombination, inspectAttachment,
+  registerAttachment, replaceCombinationAttachment, reserveCombination,
+  assertFamilyAttachmentClear, activeCombinationForCase,
+} from './combination.js';
 
 export function audit(cx: CommandContext, action: string, metadata: EventMeta): Audit {
   return {action, actor: cx.actor.id, station: cx.actor.station, at: cx.now, metadata};
@@ -96,6 +102,9 @@ export function assess(view: View, cx: CommandContext, row: JsonObject): Pending
   assertRole(cx.actor, 'assessor');
   const item = caseVersion(view, cx, row);
   requireCase(item, 'open', 'assessed');
+  if (item.combinationId && activeCombinationForCase(view, item.id)) {
+    return fail('combination_active', 'This case is running a combination trial; coordinate changes through the combination');
+  }
   const measurements = profile(object(row.profile));
   if (measurements.kind !== item.requestedKind) {
     return fail('kind_conflict', 'Assessment must describe the equipment requested by this case', 422);
@@ -238,6 +247,10 @@ export function reserve(view: View, cx: CommandContext, row: JsonObject): Pendin
   assertRole(cx.actor, 'intake');
   const item = caseVersion(view, cx, row);
   requireCase(item, 'assessed');
+  if (item.combinationId && activeCombinationForCase(view, item.id)) {
+    return fail('combination_active', 'This case already has an active combination trial');
+  }
+  assertFamilyAttachmentClear(view, cx.actor.station, item.applicant.reference);
   const asset = assetVersion(view, cx, row);
   const slot = slotVersion(view, cx, row);
   const assessment = present(item.assessment, 'Assessment');
@@ -398,6 +411,32 @@ export const commands = {
   openCase, assess, registerAsset, inspect, sendToInspection, retire, addSlot, cancelSlot,
   reserve, release, fit, handover, acceptReturn, clearReturn, cancelCase,
   correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting,
+  // Combination trials: two main devices on two dates, one shared attachment.
+  registerAttachment, inspectAttachment, reserveCombination, fitCombination,
+  handoverCombination, acceptCombinationReturn, clearCombinationReturn,
+  replaceCombinationAttachment, cancelSecondSegment, cancelCombination,
+  // Short aliases for the same formal operations.
+  bookCombination: reserveCombination,
+  createCombination: reserveCombination,
+  addCombination: reserveCombination,
+  startCombination: reserveCombination,
+  fitCombinationSegment: fitCombination,
+  combinationFit: fitCombination,
+  handoverCombinationSegment: handoverCombination,
+  combinationHandover: handoverCombination,
+  returnCombination: acceptCombinationReturn,
+  receiveCombinationReturn: acceptCombinationReturn,
+  clearCombination: clearCombinationReturn,
+  inspectCombinationReturn: clearCombinationReturn,
+  replaceAttachment: replaceCombinationAttachment,
+  swapCombinationAttachment: replaceCombinationAttachment,
+  confirmAttachmentReplacement: replaceCombinationAttachment,
+  cancelSecondTrial: cancelSecondSegment,
+  cancelCombinationSecond: cancelSecondSegment,
+  cancelCombinationSegment: cancelCombinationSegment,
+  registerAccessory: registerAttachment,
+  addAttachment: registerAttachment,
+  inspectAccessory: inspectAttachment,
 };
 
 export type Command = keyof typeof commands;
